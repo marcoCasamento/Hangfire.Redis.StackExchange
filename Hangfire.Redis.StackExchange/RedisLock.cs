@@ -17,8 +17,10 @@
 using System;
 using System.Collections.Concurrent;
 using System.Diagnostics;
+using System.Runtime.CompilerServices;
 using System.Threading;
 using Hangfire.Annotations;
+using Hangfire.Logging;
 using Hangfire.Server;
 using Hangfire.States;
 using Hangfire.Storage;
@@ -28,120 +30,173 @@ namespace Hangfire.Redis.StackExchange
 {
     internal class RedisLock : IDisposable
     {
+        private static readonly ILog Logger = LogProvider.For<RedisLock>();
         private static readonly TimeSpan DefaultHoldDuration = TimeSpan.FromSeconds(30);
-        private static readonly string OwnerId = Guid.NewGuid().ToString();
 
+        private static ThreadLocal<ConcurrentDictionary<RedisKey, LockState>> _heldLocks = new ThreadLocal<ConcurrentDictionary<RedisKey, LockState>>();
 
-        private static ThreadLocal<ConcurrentDictionary<RedisKey, byte>> _heldLocks = new ThreadLocal<ConcurrentDictionary<RedisKey, byte>>();
-
-        class StateBag
+        private class LockState
         {
-            public PerformingContext PerformingContext { get; set; }
-            public TimeSpan TimeSpan { get; set; }
+            public LockState(IDatabase redis, RedisKey key, RedisValue ownerId, TimeSpan holdDuration, PerformingContext performingContext, int acquisitionThreadId)
+            {
+                Redis = redis;
+                Key = key;
+                OwnerId = ownerId;
+                HoldDuration = holdDuration;
+                PerformingContext = performingContext;
+                AcquisitionThreadId = acquisitionThreadId;
+                AcquisitionId = Guid.NewGuid().ToString("N");
+                JobId = performingContext?.BackgroundJob?.Id;
+
+                var halfLockHoldDuration = TimeSpan.FromTicks(holdDuration.Ticks / 2);
+                SlidingExpirationTimer = new Timer(ExpirationTimerTick, this, halfLockHoldDuration, halfLockHoldDuration);
+            }
+
+            public IDatabase Redis { get; }
+            public RedisKey Key { get; }
+            public RedisValue OwnerId { get; }
+            public TimeSpan HoldDuration { get; }
+            public PerformingContext PerformingContext { get; }
+            public int AcquisitionThreadId { get; }
+            public string AcquisitionId { get; }
+            public string JobId { get; }
+            public Timer SlidingExpirationTimer { get; }
+            public int RenewalRunning;
+            public volatile bool RenewalStopped;
+            public int RefCount;
+            public int Released;
         }
 
-        private static ConcurrentDictionary<RedisKey, byte> HeldLocks
+        private static ConcurrentDictionary<RedisKey, LockState> HeldLocks
         {
             get
             {
                 var value = _heldLocks.Value;
                 if (value == null)
-                    _heldLocks.Value = value = new ConcurrentDictionary<RedisKey, byte>();
+                    _heldLocks.Value = value = new ConcurrentDictionary<RedisKey, LockState>();
                 return value;
             }
         }
 
-        private readonly IDatabase _redis;
-        private readonly RedisKey _key;
-        private readonly bool _holdsLock;
-        private volatile bool _isDisposed = false;
-        private readonly Timer _slidingExpirationTimer;
-        private int _renewalRunning;
-        private volatile bool _renewalStopped;
+        private readonly LockState _lockState;
+        private int _isDisposed;
 
-        private RedisLock([NotNull] IDatabase redis, RedisKey key, bool holdsLock, TimeSpan holdDuration)
+        private RedisLock([NotNull] LockState lockState)
         {
-            _redis = redis;
-            _key = key;
-            _holdsLock = holdsLock;
-
-            if (holdsLock)
-            {
-                HeldLocks.TryAdd(_key, 1);
-
-                // start sliding expiration timer at half timeout intervals
-                var halfLockHoldDuration = TimeSpan.FromTicks(holdDuration.Ticks / 2);
-                var state = new StateBag() { PerformingContext = HangfireSubscriber.Value, TimeSpan = holdDuration };
-                _slidingExpirationTimer = new Timer(ExpirationTimerTick, state, halfLockHoldDuration, halfLockHoldDuration);
-            }
+            _lockState = lockState;
         }
 
-        private void ExpirationTimerTick(object state)
+        private static void ExpirationTimerTick(object state)
         {
-            if (_isDisposed || _renewalStopped || Interlocked.CompareExchange(ref _renewalRunning, 1, 0) != 0)
+            var lockState = (LockState)state;
+
+            if (Volatile.Read(ref lockState.Released) != 0 || lockState.RenewalStopped || Interlocked.CompareExchange(ref lockState.RenewalRunning, 1, 0) != 0)
                 return;
 
             try
             {
                 // Disposal or a terminal failure may race with entering the callback.
-                if (_isDisposed || _renewalStopped) return;
+                if (Volatile.Read(ref lockState.Released) != 0 || lockState.RenewalStopped) return;
 
-                var stateBag = (StateBag)state;
                 Exception redisEx = null;
                 bool lockSuccesfullyExtended = false;
                 int retryCount = 10;
-                while (!_isDisposed && !lockSuccesfullyExtended && retryCount >= 0)
+                while (Volatile.Read(ref lockState.Released) == 0 && !lockSuccesfullyExtended && retryCount >= 0)
                 {
                     try
                     {
-                        lockSuccesfullyExtended = _redis.LockExtend(_key, OwnerId, stateBag.TimeSpan);
+                        lockSuccesfullyExtended = lockState.Redis.LockExtend(lockState.Key, lockState.OwnerId, lockState.HoldDuration);
                         // False means this owner lost the lock; repeating renewal cannot recover it.
                         break;
                     }
                     catch (Exception ex)
                     {
                         redisEx = ex;
-                        if (_isDisposed) return;
+                        Logger.WarnException(
+                            "Redis lock renew command threw; retrying.",
+                            ex);
+                        if (Volatile.Read(ref lockState.Released) != 0) return;
                         Thread.Sleep(3000);
                         retryCount--;
                     }
                 }
 
-                if (!_isDisposed && !lockSuccesfullyExtended)
+                if (Volatile.Read(ref lockState.Released) == 0 && !lockSuccesfullyExtended)
                 {
-                    _renewalStopped = true;
-                    _slidingExpirationTimer.Dispose();
-                    // Scheduler/storage locks do not have a performing job context.
-                    if (stateBag.PerformingContext == null) return;
+                    lockState.RenewalStopped = true;
+                    lockState.SlidingExpirationTimer.Dispose();
 
-                    new BackgroundJobClient(stateBag.PerformingContext.Storage)
+                    Logger.WarnFormat(
+                        "RedisLock renew failed permanently. event=renew_failed key={0} owner={1} jobId={2} acquisitionId={3} threadId={4} acquisitionThreadId={5} refCount={6} released={7}",
+                        lockState.Key,
+                        lockState.OwnerId,
+                        lockState.JobId ?? "n/a",
+                        lockState.AcquisitionId,
+                        Thread.CurrentThread.ManagedThreadId,
+                        lockState.AcquisitionThreadId,
+                        Volatile.Read(ref lockState.RefCount),
+                        Volatile.Read(ref lockState.Released));
+
+                    // Scheduler/storage locks do not have a performing job context.
+                    if (lockState.PerformingContext == null) return;
+
+                    new BackgroundJobClient(lockState.PerformingContext.Storage)
                         .ChangeState(
-                            stateBag.PerformingContext.BackgroundJob.Id,
-                            new FailedState(new Exception($"Unable to extend a distributed lock with Key {_key} and OwnerId {OwnerId}", redisEx)),
+                            lockState.PerformingContext.BackgroundJob.Id,
+                            new FailedState(new Exception($"Unable to extend a distributed lock with Key {lockState.Key} and OwnerId {lockState.OwnerId}", redisEx)),
                             ProcessingState.StateName
                         );
                 }
             }
             finally
             {
-                Interlocked.Exchange(ref _renewalRunning, 0);
+                Interlocked.Exchange(ref lockState.RenewalRunning, 0);
             }
         }
 
         public void Dispose()
         {
-            if (_holdsLock)
+            if (Interlocked.Exchange(ref _isDisposed, 1) != 0) return;
+
+            var refCount = Interlocked.Decrement(ref _lockState.RefCount);
+            Logger.DebugFormat(
+                "RedisLock dispose. event=dispose key={0} owner={1} jobId={2} acquisitionId={3} threadId={4} refCount={5}",
+                _lockState.Key,
+                _lockState.OwnerId,
+                _lockState.JobId ?? "n/a",
+                _lockState.AcquisitionId,
+                Thread.CurrentThread.ManagedThreadId,
+                refCount);
+
+            if (refCount > 0) return;
+            if (Interlocked.Exchange(ref _lockState.Released, 1) != 0) return;
+
+            _lockState.SlidingExpirationTimer.Dispose();
+
+            var released = _lockState.Redis.LockRelease(_lockState.Key, _lockState.OwnerId);
+            if (!released)
             {
-                _isDisposed = true;
-                _slidingExpirationTimer.Dispose();
-
-                if (!_redis.LockRelease(_key, OwnerId))
-                {
-                    Debug.WriteLine("Lock {0} already timed out", _key);
-                }
-
-                HeldLocks.TryRemove(_key, out _);
+                Logger.WarnFormat(
+                    "RedisLock release reported false. event=release_false key={0} owner={1} jobId={2} acquisitionId={3} threadId={4}",
+                    _lockState.Key,
+                    _lockState.OwnerId,
+                    _lockState.JobId ?? "n/a",
+                    _lockState.AcquisitionId,
+                    Thread.CurrentThread.ManagedThreadId);
+                Debug.WriteLine("Lock {0} already timed out", _lockState.Key);
             }
+            else
+            {
+                Logger.DebugFormat(
+                    "RedisLock released. event=released key={0} owner={1} jobId={2} acquisitionId={3} threadId={4}",
+                    _lockState.Key,
+                    _lockState.OwnerId,
+                    _lockState.JobId ?? "n/a",
+                    _lockState.AcquisitionId,
+                    Thread.CurrentThread.ManagedThreadId);
+            }
+
+            HeldLocks.TryRemove(_lockState.Key, out _);
         }
 
         public static IDisposable Acquire([NotNull] IDatabase redis, RedisKey key, TimeSpan timeOut)
@@ -154,28 +209,112 @@ namespace Hangfire.Redis.StackExchange
             if (redis == null)
                 throw new ArgumentNullException(nameof(redis));
 
-            if (HeldLocks.ContainsKey(key))
+            if (HeldLocks.TryGetValue(key, out var heldLock))
             {
                 // lock is already held
-                return new RedisLock(redis, key, false, holdDuration);
+                var refCount = Interlocked.Increment(ref heldLock.RefCount);
+                Logger.DebugFormat(
+                    "RedisLock reentrant acquire. event=reentrant_acquire key={0} owner={1} jobId={2} acquisitionId={3} threadId={4} refCount={5}",
+                    heldLock.Key,
+                    heldLock.OwnerId,
+                    heldLock.JobId ?? "n/a",
+                    heldLock.AcquisitionId,
+                    Thread.CurrentThread.ManagedThreadId,
+                    refCount);
+                return new RedisLock(heldLock);
             }
+
+            var performingContext = HangfireSubscriber.Value;
+            var jobId = performingContext?.BackgroundJob?.Id;
+            Logger.DebugFormat(
+                "RedisLock acquire start. event=acquire_start key={0} holdMs={1} timeoutMs={2} threadId={3} jobId={4}",
+                key,
+                holdDuration.TotalMilliseconds,
+                timeOut.TotalMilliseconds,
+                Thread.CurrentThread.ManagedThreadId,
+                jobId ?? "n/a");
 
             // The comparison below uses timeOut as a max timeSpan in waiting Lock
             var i = 0;
-            var lockExpirationTime = DateTime.UtcNow + timeOut;
+            var startedAt = DateTime.UtcNow;
+            var lockExpirationTime = startedAt + timeOut;
+            var ownerId = Guid.NewGuid().ToString("N");
             do
             {
-                if (redis.LockTake(key, OwnerId, holdDuration))
+                if (redis.LockTake(key, ownerId, holdDuration))
                 {
                     // we have successfully acquired the lock
-                    return new RedisLock(redis, key, true, holdDuration);
+                    LockState lockState = null;
+                    try
+                    {
+                        lockState = new LockState(redis, key, ownerId, holdDuration, performingContext, Thread.CurrentThread.ManagedThreadId)
+                        {
+                            RefCount = 1
+                        };
+                        if (!HeldLocks.TryAdd(key, lockState))
+                            throw new InvalidOperationException($"Unable to track held lock {key} on current thread.");
+
+                        Logger.DebugFormat(
+                            "RedisLock acquire success. event=acquire_success key={0} owner={1} jobId={2} acquisitionId={3} threadId={4} elapsedMs={5}",
+                            key,
+                            ownerId,
+                            jobId ?? "n/a",
+                            lockState.AcquisitionId,
+                            Thread.CurrentThread.ManagedThreadId,
+                            (DateTime.UtcNow - startedAt).TotalMilliseconds);
+
+                        return new RedisLock(lockState);
+                    }
+                    catch
+                    {
+                        lockState?.SlidingExpirationTimer.Dispose();
+                        redis.LockRelease(key, ownerId);
+                        Logger.WarnFormat(
+                            "RedisLock acquire cleanup after setup failure. event=acquire_cleanup key={0} owner={1} jobId={2} threadId={3}",
+                            key,
+                            ownerId,
+                            jobId ?? "n/a",
+                            Thread.CurrentThread.ManagedThreadId);
+                        throw;
+                    }
                 }
-                
+
                 SleepBackOffMultiplier(i++, (int)(lockExpirationTime - DateTime.UtcNow).TotalMilliseconds);
             }
             while (DateTime.UtcNow < lockExpirationTime);
 
+            var lockDiagnostics = TryGetLockDiagnostics(redis, key);
+            Logger.WarnFormat(
+                "RedisLock acquire timeout. event=acquire_timeout key={0} owner={1} jobId={2} threadId={3} elapsedMs={4} timeoutMs={5} attempts={6} localHeld={7} redisTtl={8} redisOwner={9}",
+                key,
+                ownerId,
+                jobId ?? "n/a",
+                Thread.CurrentThread.ManagedThreadId,
+                (DateTime.UtcNow - startedAt).TotalMilliseconds,
+                timeOut.TotalMilliseconds,
+                i,
+                HeldLocks.TryGetValue(key, out _),
+                lockDiagnostics.Ttl ?? "n/a",
+                lockDiagnostics.Owner ?? "n/a");
+
             throw new DistributedLockTimeoutException($"Failed to acquire lock on {key} within given timeout ({timeOut})");
+        }
+
+        private static (string Owner, string Ttl) TryGetLockDiagnostics(IDatabase redis, RedisKey key)
+        {
+            try
+            {
+                var redisOwner = redis.StringGet(key);
+                var ttl = redis.KeyTimeToLive(key);
+                return (
+                    redisOwner.HasValue ? redisOwner.ToString() : null,
+                    ttl.HasValue ? ttl.Value.ToString() : null);
+            }
+            catch (Exception ex)
+            {
+                Logger.WarnException($"Unable to collect Redis lock diagnostics for key '{key}'.", ex);
+                return (null, null);
+            }
         }
 
         private static void SleepBackOffMultiplier(int i, int maxWait)

@@ -1,10 +1,12 @@
 ﻿using Hangfire.Storage;
 using StackExchange.Redis;
 using System;
+using System.Collections.Concurrent;
 using System.Threading;
 using System.Threading.Tasks;
 using Hangfire.Redis.StackExchange;
 using Hangfire.Redis.Tests.Utils;
+using Moq;
 using Xunit;
 
 namespace Hangfire.Redis.Tests
@@ -144,5 +146,100 @@ namespace Hangfire.Redis.Tests
             sync2.Set();
             thread1.Join();
         }
-    }
-}
+
+        [Fact, CleanRedis]
+        public void NestedLockShouldKeepOwnershipUntilLastDisposeEvenWhenDisposedOutOfOrder()
+        {
+            var db = RedisUtils.CreateClient();
+            var key = "nested-out-of-order-" + Guid.NewGuid();
+
+            var outer = RedisLock.Acquire(db, key, TimeSpan.FromMilliseconds(100), TimeSpan.FromSeconds(5));
+            var inner = RedisLock.Acquire(db, key, TimeSpan.FromMilliseconds(100), TimeSpan.FromSeconds(5));
+
+            outer.Dispose();
+
+            using (var nestedAfterOuterDispose = RedisLock.Acquire(db, key, TimeSpan.FromMilliseconds(100), TimeSpan.FromSeconds(5)))
+            {
+                Assert.NotNull(nestedAfterOuterDispose);
+
+                Exception threadFailure = null;
+                var sync = new ManualResetEventSlim();
+                var thread = new Thread(() =>
+                {
+                    sync.Set();
+                    try
+                    {
+                        using (RedisLock.Acquire(db, key, TimeSpan.FromMilliseconds(100), TimeSpan.FromSeconds(5)))
+                        {
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        threadFailure = ex;
+                    }
+                });
+
+                thread.Start();
+                Assert.True(sync.Wait(1000));
+                thread.Join();
+
+                Assert.IsType<DistributedLockTimeoutException>(threadFailure);
+            }
+
+            inner.Dispose();
+        }
+
+        [Fact]
+        public void ConstructorFailureAfterLockTakeShouldReleaseRedisLockAndClearReentrancyState()
+        {
+            var key = (RedisKey)("ctor-failure-" + Guid.NewGuid());
+            var database = new Mock<IDatabase>(MockBehavior.Strict);
+
+            database.Setup(db => db.LockTake(key, It.IsAny<RedisValue>(), It.IsAny<TimeSpan>(), It.IsAny<CommandFlags>()))
+                .Returns(true);
+            database.Setup(db => db.LockRelease(key, It.IsAny<RedisValue>(), It.IsAny<CommandFlags>()))
+                .Returns(true);
+
+            Assert.Throws<ArgumentOutOfRangeException>(() =>
+                RedisLock.Acquire(database.Object, key, TimeSpan.FromMilliseconds(10), TimeSpan.FromMilliseconds(-4)));
+
+            using (RedisLock.Acquire(database.Object, key, TimeSpan.FromMilliseconds(10), TimeSpan.FromMilliseconds(100)))
+            {
+            }
+
+            database.Verify(db => db.LockRelease(key, It.IsAny<RedisValue>(), It.IsAny<CommandFlags>()), Times.Exactly(2));
+            database.Verify(db => db.LockTake(key, It.IsAny<RedisValue>(), It.IsAny<TimeSpan>(), It.IsAny<CommandFlags>()), Times.Exactly(2));
+        }
+
+        [Fact]
+        public void EachAcquireShouldUseDistinctOwnerToken()
+        {
+            var owners = new ConcurrentQueue<RedisValue>();
+            var database = new Mock<IDatabase>(MockBehavior.Strict);
+
+            database.Setup(db => db.LockTake(It.IsAny<RedisKey>(), It.IsAny<RedisValue>(), It.IsAny<TimeSpan>(), It.IsAny<CommandFlags>()))
+                .Returns<RedisKey, RedisValue, TimeSpan, CommandFlags>((k, owner, t, f) =>
+                {
+                    owners.Enqueue(owner);
+                    return true;
+                });
+            database.Setup(db => db.LockExtend(It.IsAny<RedisKey>(), It.IsAny<RedisValue>(), It.IsAny<TimeSpan>(), It.IsAny<CommandFlags>()))
+                .Returns(true);
+            database.Setup(db => db.LockRelease(It.IsAny<RedisKey>(), It.IsAny<RedisValue>(), It.IsAny<CommandFlags>()))
+                .Returns(true);
+
+            using (RedisLock.Acquire(database.Object, "key-a", TimeSpan.FromMilliseconds(50), TimeSpan.FromSeconds(1)))
+            {
+            }
+
+            using (RedisLock.Acquire(database.Object, "key-b", TimeSpan.FromMilliseconds(50), TimeSpan.FromSeconds(1)))
+            {
+            }
+
+            Assert.True(owners.TryDequeue(out var firstOwner));
+            Assert.True(owners.TryDequeue(out var secondOwner));
+            Assert.NotEqual(firstOwner, secondOwner);
+        }
+
+            }
+        }
