@@ -110,6 +110,8 @@ namespace Hangfire.Redis.StackExchange
 
         internal bool UseTransactions => _options.UseTransactions;
 
+        internal TimeSpan FetchJitter => _options.FetchJitter;
+
         public override IMonitoringApi GetMonitoringApi()
         {
             return new RedisMonitoringApi(this, _connectionMultiplexer.GetDatabase(Db));

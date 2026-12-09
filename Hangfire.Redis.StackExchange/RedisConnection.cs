@@ -35,6 +35,11 @@ namespace Hangfire.Redis.StackExchange
         private readonly RedisSubscription _subscription;
         private readonly TimeSpan _fetchTimeout = TimeSpan.FromMinutes(3);
         private readonly IServer redisServer;
+
+        [ThreadStatic]
+        private static Random _jitterRandom;
+
+        private static Random JitterRandom => _jitterRandom ??= new Random(Guid.NewGuid().GetHashCode());
         public RedisConnection(
             [NotNull] RedisStorage storage,
             [NotNull] IServer redisServer,
@@ -213,6 +218,13 @@ namespace Hangfire.Redis.StackExchange
             do
             {
                 cancellationToken.ThrowIfCancellationRequested();
+
+                var jitter = _storage.FetchJitter;
+                if (jitter > TimeSpan.Zero)
+                {
+                    cancellationToken.WaitHandle.WaitOne(TimeSpan.FromTicks((long)(JitterRandom.NextDouble() * jitter.Ticks)));
+                    cancellationToken.ThrowIfCancellationRequested();
+                }
 
                 for (int i = 0; i < queues.Length; i++)
                 {
