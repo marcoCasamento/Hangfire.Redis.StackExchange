@@ -50,6 +50,13 @@ namespace Hangfire.Redis.StackExchange
         public TimeSpan FetchTimeout { get; set; }
 
         /// <summary>
+        /// Upper bound of a random wait before each fetch attempt. Zero (the default) disables it. A non-zero value
+        /// stops the servers with the lowest latency to Redis from winning nearly every job when all idle workers
+        /// are woken by the same notification.
+        /// </summary>
+        public TimeSpan FetchJitter { get; set; }
+
+        /// <summary>
         /// Time that should pass between expired jobs cleanup.
         /// RedisStorage uses non-expiring keys, so to clean up the store there is a thread running a IServerComponent
         /// that take care of deleting expired jobs from redis.
