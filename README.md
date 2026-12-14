@@ -75,6 +75,7 @@ namespace Hangfire.Redis
 
         public TimeSpan InvisibilityTimeout { get; set; }
         public TimeSpan FetchTimeout { get; set; }
+        public TimeSpan FetchJitter { get; set; }
         public string Prefix { get; set; }
         public int Db { get; set; }
         public int SucceededListSize { get; set; }
@@ -84,6 +85,23 @@ namespace Hangfire.Redis
 ```
 
 > It is **highly recommended** to set the **Prefix** property, to avoid overlap with other projects that targets the same Redis store!
+
+##### FetchJitter
+
+`FetchJitter` (default `TimeSpan.Zero`, i.e. disabled) is the upper bound of a random wait applied before each fetch attempt, including the attempt following a pub/sub wake-up.
+
+When several Hangfire servers share the same Redis, every enqueue wakes all idle workers on all servers and they race on `RPOPLPUSH`: the server with the lowest latency to Redis wins almost every time and ends up running nearly all the jobs ([#166](https://github.com/marcoCasamento/Hangfire.Redis.StackExchange/issues/166)). Setting a non-zero `FetchJitter` makes each worker wait a random time between zero and `FetchJitter` before fetching, so the job is picked up by a random server rather than the fastest one.
+
+```cs
+configuration.UseRedisStorage(Redis, new RedisStorageOptions
+{
+    FetchJitter = TimeSpan.FromMilliseconds(250)
+});
+```
+
+- Queues are still checked in priority order.
+- The wait ends immediately when the server shuts down.
+- Each fetch can be delayed by up to `FetchJitter`, which is why the option is off by default. Pick a value that is acceptable for your pickup latency (in the PR benchmark, 250 ms spread the load almost evenly across 4 servers).
 
 #### app.UseHangfireServer(...)
 
